@@ -11,38 +11,41 @@ once the bot has played 100 ranked sets and is rated above house-starter. The bo
 built and entered for that bounty; everything below describes what actually runs on
 the ladder.
 
-## What it does
+## Current version: v3 (uploaded 19 Dec 2026)
+
+v1/v2 played the first ladder sets (v2: 18 sets, rating 985 when replaced). Replay
+analysis showed v2's hulls wedging on city-map buildings (diagonal BFS waypoints cut
+building corners, no local avoidance), all four hulls piling onto the centre objective,
+and shots fired without own line-of-sight. v3 fixes those:
 
 - Drafts two MBTs and two scouts (12 points).
-- In `hello()` it precomputes BFS distance fields over passable terrain to every
-  objective (plus both spawns), so movement follows real routes around rivers,
-  ruins and buildings instead of steering blindly at a point.
-- Hulls are assigned to objectives by capture value, current ownership and route
-  distance, refreshed every 120 ticks; the heavy centre gets the weight of the squad.
-- Combat: focus fire on wounded, shootable targets; shots are led by shell flight
-  time using tracked enemy velocity; MBTs and scouts reverse-kite inside their
-  preferred range band so front armor stays on the threat; direct fire is held when
-  a friendly hull is in the lane (Season 3 friendly fire); incoming artillery is
-  dodged; low-HP hulls that are not holding a scoring point fall back toward spawn.
+- Navigation: 4-connected BFS path-following around impassable terrain (buildings
+  included) plus a local fan-avoidance steering layer, so hulls route around rivers,
+  ruins and buildings instead of wedging on them.
+- Objective assignment with diminishing returns (centre capped at 2 hulls, flanks 1
+  each, centre discounted before it starts scoring at tick 500, keeper hysteresis);
+  a sole holder/contester no longer leaves the objective radius to kite or chase.
+- Combat: focus fire on wounded targets, shots led by shell flight time, fire only
+  with own line-of-sight, friendly-fire lane checks (Season 3), artillery dodging,
+  preferred-range bands per hull type, target priority for artillery/missile/drone.
 - Orders are only sent when they will be accepted (reload, aim tolerance, range,
   ammo all checked first), so refused orders stay near zero.
 
-## Local results
+## Local results (simulator only, not ladder)
 
-Tested with the official harness (`local-test.mjs`, Season 3 rules) against the
-house bots, 20 seeds from both sides (160 games):
+Measured locally with the official SDK harness (Season 3 rules, each seed played from
+both sides) before uploading v3. These are local numbers against house bots and the
+previous version — ladder results will differ.
 
-- Overall: 96-63-1 (60.0% wins)
-- vs brawler 19-20-1, vs holder 22-18, vs random 27-13, vs hunter 28-12
-- Damage dealt/taken per game: 325/242; refused orders ~1.5/game; zero tick errors
-
-The unmodified starter controller scores 36.3% on the same kind of test
-(10 seeds, 80 games).
+- v3 vs v2 head-to-head, 100 games: 78W-21L-1D (city maps 46-2)
+- v3 vs house bots, 400 games: 372 wins (93%) — brawler 94-6, holder 99-1,
+  hunter 84-16, random 95-5. v2 scored 56.3% on the same seeds.
+- Blocked (wedged) hull-ticks: 1.7% for v3 vs 11.9% for v2; zero tick errors.
 
 ## Files
 
 - `ember-striker.js` — the exact controller source uploaded to the ladder
-  (version v2 at time of writing).
+  (version v3).
 
 ## Links
 

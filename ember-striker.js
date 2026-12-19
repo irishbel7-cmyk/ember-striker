@@ -1,4 +1,15 @@
-// ember-striker — original battle.training Armor controller by Pria Solo.
+// ember-striker v3 candidate (LOCAL ONLY, not uploaded) — based on v2.
+// Changes vs v2: (1) objective assignment with diminishing returns + centre cap 2
+// (v2 sent all 4 hulls to centre and conceded both flanks), centre discounted
+// before it opens; (2) sole holder/contester never leaves the objective radius
+// to chase/kite; (3) direct fire only with own LOS (seenBy) so MBT ammo is not
+// wasted into buildings/ridges; (4) missile lock handling fixed (gun.mode is
+// "direct" with lockTicks in the sim, v2's mode==="lock" branch was dead);
+// (5) navigation: strict 4-connected BFS path following + local fan avoidance
+// (v2 cut building corners diagonally and wedged on city walls for whole
+// games); (6) longer preferred ranges (MBT 24 / scout 15), artillery/missile/
+// drone target priority, halt-to-shoot only for MBTs; (7) hunt mode only when
+// the points lead is mathematically safe against APC-doubled scoring.
 // Strategy: precompute BFS distance fields to every objective in hello(),
 // assign hulls by capture value/speed, focus fire with target leading,
 // fight from a preferred range band, dodge indirect fire, never waste
@@ -44,17 +55,27 @@ function makeField(gx, gy) {
   return field;
 }
 
-// Waypoint: walk downhill on the field a few tiles for smooth steering.
+// Waypoint: follow the BFS path tile by tile (4-connected, so we never cut a
+// building corner diagonally), then shortcut to the furthest path tile we can
+// drive to in a straight line with hull clearance.
+function driveClear(x1, y1, x2, y2) {
+  const d = dist(x1, y1, x2, y2), steps = Math.max(1, Math.ceil(d / (FP * 0.4)));
+  for (let i = 1; i <= steps; i++) {
+    const x = x1 + (x2 - x1) * i / steps, y = y1 + (y2 - y1) * i / steps;
+    if (!passableTile(Math.floor(x / FP), Math.floor(y / FP))) return false;
+  }
+  return true;
+}
 function fieldWaypoint(field, x, y, goalX, goalY) {
   const W = MAP.width;
   let tx = clamp(Math.floor(x / FP), 0, W - 1), ty = clamp(Math.floor(y / FP), 0, MAP.height - 1);
   if (field[ty * W + tx] < 0) return [goalX, goalY];
-  for (let step = 0; step < 4; step++) {
+  const path = [];
+  for (let step = 0; step < 10; step++) {
     const d = field[ty * W + tx];
-    if (d <= 1) break;
+    if (d <= 0) break;
     let bx = tx, by = ty, bd = d;
-    const cand = [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]];
-    for (const [dx, dy] of cand) {
+    for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
       const nx = tx + dx, ny = ty + dy;
       if (nx < 0 || ny < 0 || nx >= W || ny >= MAP.height) continue;
       const nd = field[ny * W + nx];
@@ -62,8 +83,13 @@ function fieldWaypoint(field, x, y, goalX, goalY) {
     }
     if (bx === tx && by === ty) break;
     tx = bx; ty = by;
+    path.push([tx * FP + FP / 2, ty * FP + FP / 2]);
   }
-  return [tx * FP + FP / 2, ty * FP + FP / 2];
+  if (!path.length) return [goalX, goalY];
+  // furthest reachable path tile wins; always at least the next tile
+  let wp = path[0];
+  for (const p of path) if (driveClear(x, y, p[0], p[1])) wp = p;
+  return wp;
 }
 
 function fieldDist(field, x, y) {
@@ -136,13 +162,16 @@ globalThis.controller = {
     if (needAssign && OBJS.length) {
       // value of an objective: weight, discounted if we already hold it alone,
       // boosted if the enemy holds it (denying their income counts double-ish)
+      const centreOpensAt = (R.objectives && R.objectives.centreOpensAt) || 0;
       const values = OBJS.map((obj, i) => {
         let v = obj.weight;
+        // centre scores nothing before it opens; flanks score from tick 0
+        if (obj.weight >= 3 && o.tick < centreOpensAt) v *= 0.4;
         const cur = o.objectives[i];
         if (cur) {
-          if (cur.owner === SIDE && cur.state === "held") v *= 0.25;
-          else if (cur.owner === 1 - SIDE) v *= 1.6;
-          else if (cur.state === "contested") v *= 1.3;
+          if (cur.owner === SIDE && cur.state === "held") v *= 0.18;
+          else if (cur.owner === 1 - SIDE) v *= 1.5;
+          else if (cur.state === "contested") v *= 1.25;
         }
         return v;
       });
@@ -156,13 +185,20 @@ globalThis.controller = {
       for (const u of sorted) {
         let bestI = 0, bestS = -Infinity;
         for (let i = 0; i < OBJS.length; i++) {
-          const cap = OBJS[i].weight >= 3 ? 4 : 1;
-          if (counts[i] >= cap) continue;
+          // at most 2 hulls on the centre, 1 per flank: extra hulls earn nothing
+          // on a point already held/contested, they belong on another point
+          const cap = OBJS[i].weight >= 3 ? (alive.length <= 2 ? 1 : 2) : 1;
+          if (counts[i] >= cap && u.kind !== "drone") continue;
           const d = u.kind === "drone" ? dist(u.x, u.y, OBJS[i].x, OBJS[i].y) / FP : fieldDist(FIELDS[i], u.x, u.y);
-          const s = values[i] / (6 + d) - counts[i] * 0.004;
+          // diminishing returns: 2nd hull on a point is worth ~1/4 of the 1st
+          let s = values[i] / (6 + d) / (1 + counts[i] * 3);
+          if (u.kind === "apc" && counts[i] === 0) s *= 1.7; // APC scores 2x on a point
+          if (u.kind === "drone") s = values[i] / (10 + d);   // spotter, cannot capture in s3
+          // hysteresis: a hull already inside a point prefers to stay its keeper
+          if (dist(u.x, u.y, OBJS[i].x, OBJS[i].y) <= OBJS[i].radius) s *= 2.2;
           if (s > bestS) { bestS = s; bestI = i; }
         }
-        counts[bestI]++;
+        if (u.kind !== "drone") counts[bestI]++;
         const st = unitState.get(u.id) || { stuckUntil: 0, turnDir: 1 };
         st.goalIdx = bestI; st.reassignAt = o.tick + 120;
         unitState.set(u.id, st);
@@ -185,8 +221,8 @@ globalThis.controller = {
         let s = -d / FP;
         s += (1 - c.hpFrac / FP) * 26;                 // finish wounded hulls
         if (gun.maxRange && d <= gun.maxRange) s += 18; // already shootable
-        if (c.kind === "artillery" || c.kind === "missile") s += 6;
-        if (c.kind === "drone") s -= 8;
+        if (c.kind === "artillery" || c.kind === "missile") s += 14;
+        if (c.kind === "drone") s += (u.kind === "scout" || u.kind === "apc") ? 10 : -8;
         if (s > targetScore) { targetScore = s; target = c; targetDist = d; }
       }
       const tm = target ? memory.get(target.id) : null;
@@ -198,11 +234,14 @@ globalThis.controller = {
       if (obj) { goal = [obj.x, obj.y]; goalField = FIELDS[objIdx]; arriveR = obj.radius * 0.55; }
 
       // late game: if ahead and points are locked-ish, hunt; if behind, push objectives harder
-      const huntMode = o.tick > 2400 && scoreDiff > ticksLeft * totalWeight * 0.35 && o.contacts.length === 0;
+      // only hunt when the points lead is mathematically safe even if an enemy
+      // APC doubles the heaviest point for every remaining tick; otherwise
+      // holding points wins and chasing throws the lead away
+      const huntMode = o.tick > 2400 && scoreDiff > ticksLeft * totalWeight * 2 && o.contacts.length === 0;
       if (huntMode) { goal = ESPAWN; goalField = FIELDS[OBJS.length]; arriveR = 4 * FP; }
 
       // artillery / missile keep their distance; drone spots from standoff
-      const prefRange = { mbt: 21, scout: 13, apc: 8, artillery: 34, missile: 26, engineer: 7, drone: 24 }[u.kind] || 12;
+      const prefRange = { mbt: 24, scout: 15, apc: 8, artillery: 34, missile: 26, engineer: 7, drone: 24 }[u.kind] || 12;
       let combatMove = null, kiteReverse = false;
       if (target) {
         const dTiles = targetDist / FP;
@@ -223,7 +262,12 @@ globalThis.controller = {
       let holding = false;
       if (obj && u.kind !== "drone") {
         const cur = o.objectives[objIdx];
-        if (dist(u.x, u.y, obj.x, obj.y) <= obj.radius && cur && cur.owner === SIDE) holding = true;
+        const inside = dist(u.x, u.y, obj.x, obj.y) <= obj.radius;
+        const friendsInside = alive.filter(f => f.kind !== "drone" && dist(f.x, f.y, obj.x, obj.y) <= obj.radius).length;
+        // sole friendly hull inside: leaving hands the point (or its denial) away,
+        // whether we hold it, contest it, or are denying an enemy-held point
+        if (inside && cur && friendsInside <= 1) holding = true;
+        else if (inside && cur && cur.owner === SIDE && cur.state === "held") holding = true;
       }
       if (combatMove && !holding) { goal = combatMove; goalField = null; arriveR = 1.5 * FP; }
       if (kiteReverse && holding) kiteReverse = false;
@@ -240,7 +284,7 @@ globalThis.controller = {
       if (dodge && u.kind !== "drone") { goal = dodge; goalField = null; arriveR = 0; }
 
       // low-hp preservation when not holding a scoring point
-      if (!holding && u.hp < u.maxHp * 0.22 && target && targetDist < 16 * FP && u.kind !== "drone") {
+      if (!holding && u.hp < u.maxHp * 0.18 && target && targetDist < 16 * FP && u.kind !== "drone") {
         goal = SPAWN; goalField = FIELDS[OBJS.length + 1]; arriveR = 3 * FP;
       }
 
@@ -258,12 +302,29 @@ globalThis.controller = {
         const dGoal = dist(u.x, u.y, goal[0], goal[1]);
         if (dGoal > arriveR) {
           const wp = (goalField && u.kind !== "drone") ? fieldWaypoint(goalField, u.x, u.y, goal[0], goal[1]) : goal;
-          if (u.blocked && o.tick >= st.stuckUntil) { st.stuckUntil = o.tick + 14; st.turnDir = -st.turnDir; }
+          if (u.blocked && o.tick >= st.stuckUntil) {
+            st.stuckUntil = o.tick + 18;
+            const toWp = angDiff(u.heading, angleTo(u.x, u.y, wp[0], wp[1]));
+            st.turnDir = toWp >= 0 ? 1 : -1;
+          }
           if (o.tick < st.stuckUntil) {
             order.throttle = -FP;
             order.steer = st.turnDir * FP;
           } else {
-            const want = angleTo(u.x, u.y, wp[0], wp[1]);
+            let want = angleTo(u.x, u.y, wp[0], wp[1]);
+            // local avoidance: if the road ahead is a wall, fan out to the
+            // nearest heading with clear ground 2 tiles ahead (city streets)
+            if (u.kind !== "drone") {
+              const probe = (a, r) => passableTile(
+                Math.floor((u.x + Math.cos(a / FULL * 2 * Math.PI) * r * FP) / FP),
+                Math.floor((u.y + Math.sin(a / FULL * 2 * Math.PI) * r * FP) / FP));
+              if (!probe(want, 2.0) || !probe(want, 1.2)) {
+                for (const off of [341, -341, 683, -683, 1024, -1024, 1365, -1365]) {
+                  const a = (want + off) & (FULL - 1);
+                  if (probe(a, 2.0) && probe(a, 1.2)) { want = a; break; }
+                }
+              }
+            }
             const d = angDiff(u.heading, want);
             order.steer = clamp(Math.round(d / Math.max(1, spec.turnRate) * FP), -FP, FP);
             order.throttle = Math.abs(d) > 700 ? Math.round(FP * 0.15)
@@ -278,7 +339,7 @@ globalThis.controller = {
         }
       }
       // halt to shoot straight (Season 3 move dispersion) when a shot is imminent
-      if (target && gun.mode === "direct" && u.reload <= 3 && targetDist <= (gun.maxRange || 0) && !dodge && !kiteReverse) {
+      if (target && u.kind === "mbt" && gun.mode === "direct" && u.reload <= 3 && targetDist <= (gun.maxRange || 0) && !dodge && !kiteReverse) {
         order.throttle = 0;
       }
 
@@ -291,11 +352,24 @@ globalThis.controller = {
           aimX = Math.round(target.x + tm.vx * flight);
           aimY = Math.round(target.y + tm.vy * flight);
         }
-        if (gun.mode === "direct") {
+        if (gun.lockTicks) {
+          // missile: mode is "direct" but fire needs a maintained lock
+          order.target = target.id;
+          order.aimAt = [aimX, aimY];
+          if (u.reload === 0 && u.ammo !== 0 && u.lockTarget === target.id &&
+              u.lockTicks >= gun.lockTicks &&
+              targetDist >= (gun.minRange || 0) && targetDist <= gun.maxRange) {
+            order.fire = true;
+          }
+        } else if (gun.mode === "direct") {
           order.aimAt = [aimX, aimY];
           const aimed = Math.abs(angDiff(u.turret, angleTo(u.x, u.y, aimX, aimY))) <= (gun.aimTolerance || 100);
           const inRange = targetDist <= gun.maxRange && targetDist >= (gun.minRange || 0);
-          if (u.reload === 0 && aimed && inRange && (u.ammo !== 0) &&
+          // only shoot what this hull itself can see: a contact spotted by a
+          // teammate may be behind a building/ridge from here, and an MBT has
+          // just 18 rounds to waste into cover
+          const ownLos = !target.seenBy || target.seenBy.includes(u.id);
+          if (u.reload === 0 && aimed && inRange && (u.ammo !== 0) && ownLos &&
               laneClear(u.x, u.y, aimX, aimY, alive, u.id)) {
             order.fire = [aimX, aimY];
           }
